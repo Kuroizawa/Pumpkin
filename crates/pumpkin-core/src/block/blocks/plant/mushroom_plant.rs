@@ -109,12 +109,28 @@ impl MushroomPlantBlock {
             }
         }
 
-        world.set_block_state(pos, BlockStateId::AIR, BlockFlags::NOTIFY_ALL);
-
+        let mut blocks = Blocks::new();
         if block == &Block::BROWN_MUSHROOM {
-            place_huge_brown_mushroom(world, pos, tree_height);
+            place_huge_brown_mushroom(&mut blocks, pos, tree_height);
         } else if block == &Block::RED_MUSHROOM {
-            place_huge_red_mushroom(world, pos, tree_height);
+            place_huge_red_mushroom(&mut blocks, pos, tree_height);
+        }
+        // The small mushroom makes room for the stem.
+        blocks.retain(|(at, _)| at == pos || can_replace(world, at));
+
+        let event = world.plugin_event(|| {
+            BlockFertilizeEvent::new(*pos, world.clone(), None, std::mem::take(&mut blocks))
+        });
+        if let Some(event) = event {
+            if event.cancelled {
+                return false;
+            }
+            blocks = event.changed_blocks;
+        }
+
+        world.set_block_state(pos, BlockStateId::AIR, BlockFlags::NOTIFY_ALL);
+        for (at, state_id) in blocks {
+            world.set_block_state(&at, state_id, BlockFlags::NOTIFY_ALL);
         }
 
         true

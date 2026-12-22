@@ -13,6 +13,7 @@ use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId};
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
+use pumpkin_util::resource_location::ToResourceLocation;
 use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::BlockAccessor;
 use pumpkin_world::world::BlockFlags;
@@ -82,7 +83,7 @@ impl BlockBehaviour for FarmlandBlock {
                         EntityChangeBlockEvent::new(
                             entity.entity_id,
                             pos,
-                            Block::DIRT.to_resource_location(),
+                            (&Block::DIRT).to_resource_location(),
                         )
                     })
                 {
