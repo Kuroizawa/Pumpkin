@@ -1,4 +1,5 @@
 use pumpkin_data::BlockStateId;
+use rustc_hash::FxHashSet;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -996,6 +997,14 @@ impl ToFromWasmEvent for BlockFertilizeEvent {
     fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
         data.cleanup_event(state);
         self.cancelled = data.cancelled;
+        // A plugin can only take blocks out. Everything it returns is one of the old blocks.
+        let kept: FxHashSet<(i32, i32, i32)> = data
+            .changed_blocks
+            .iter()
+            .map(|(pos, _)| (pos.x, pos.y, pos.z))
+            .collect();
+        self.changed_blocks
+            .retain(|(pos, _)| kept.contains(&(pos.0.x, pos.0.y, pos.0.z)));
     }
 
     fn from_wasm_event(_data: Self::Wit, _state: &mut PluginHostState) -> Self {

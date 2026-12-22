@@ -19,9 +19,10 @@ use pumpkin_world::{
     },
     world::{BlockAccessor, BlockFlags},
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::block::entities::block_entity_from_nbt;
+use crate::plugin::api::events::block::block_fertilize::BlockFertilizeEvent;
 use crate::world::World;
 
 pub struct WorldGenerationCache {
@@ -71,6 +72,35 @@ impl WorldGenerationCache {
 
     pub fn apply(self) {
         self.apply_while(|| true);
+    }
+
+    /// Applies what grew at `origin`. A plugin can cancel it all or remove single blocks.
+    /// Returns whether it grew.
+    pub fn apply_fertilized(mut self, origin: BlockPos) -> bool {
+        let world = self.world.clone();
+        let event = world.plugin_event(|| {
+            let changed = self
+                .overlay
+                .iter()
+                .filter(|(pos, state)| world.get_block_state_id(pos) != **state)
+                .map(|(pos, state)| (*pos, *state))
+                .collect();
+            BlockFertilizeEvent::new(origin, world.clone(), None, changed)
+        });
+        if let Some(event) = event {
+            if event.cancelled {
+                return false;
+            }
+            let kept: FxHashSet<BlockPos> =
+                event.changed_blocks.iter().map(|(pos, _)| *pos).collect();
+            self.pending.retain(|(pos, _)| kept.contains(pos));
+            self.block_entities.retain(|nbt| {
+                let at = |key| nbt.get_int(key).unwrap_or_default();
+                kept.contains(&BlockPos::new(at("x"), at("y"), at("z")))
+            });
+        }
+        self.apply();
+        true
     }
 
     pub(super) fn apply_while(self, current: impl Fn() -> bool) {

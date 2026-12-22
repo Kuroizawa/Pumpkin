@@ -11,6 +11,7 @@ use crate::block::{
     BlockBehaviour, BlockMetadata, BonemealArgs, CanPlaceAtArgs, GetStateForNeighborUpdateArgs,
     RandomTickArgs, blocks::plant::PlantBlockBase, can_support_center,
 };
+use crate::plugin::api::events::block::block_fertilize::BlockFertilizeEvent;
 use crate::plugin::api::events::world::structure_grow::{StructureGrowEvent, TreeType};
 use crate::world::World;
 
@@ -120,15 +121,16 @@ impl MushroomPlantBlock {
     }
 }
 
-fn place_mushroom_block(world: &Arc<World>, pos: &BlockPos, state_id: BlockStateId) {
-    let block = world.get_block(pos);
-    let state = world.get_block_state(pos);
-    if state.is_air() || block.has_tag(&tag::Block::MINECRAFT_REPLACEABLE_BY_MUSHROOMS) {
-        world.set_block_state(pos, state_id, BlockFlags::NOTIFY_ALL);
-    }
+fn can_replace(world: &World, pos: &BlockPos) -> bool {
+    world.get_block_state(pos).is_air()
+        || world
+            .get_block(pos)
+            .has_tag(&tag::Block::MINECRAFT_REPLACEABLE_BY_MUSHROOMS)
 }
 
-fn place_huge_brown_mushroom(world: &Arc<World>, pos: &BlockPos, tree_height: i32) {
+type Blocks = Vec<(BlockPos, BlockStateId)>;
+
+fn place_huge_brown_mushroom(blocks: &mut Blocks, pos: &BlockPos, tree_height: i32) {
     let radius = 3;
     let cap_y = pos.0.y + tree_height;
     for j in -radius..=radius {
@@ -150,7 +152,7 @@ fn place_huge_brown_mushroom(world: &Arc<World>, pos: &BlockPos, tree_height: i3
             };
             let state_id = props.to_state_id(&Block::BROWN_MUSHROOM_BLOCK);
             let cap_pos = BlockPos::new(pos.0.x + j, cap_y, pos.0.z + k);
-            place_mushroom_block(world, &cap_pos, state_id);
+            blocks.push((cap_pos, state_id));
         }
     }
 
@@ -165,11 +167,11 @@ fn place_huge_brown_mushroom(world: &Arc<World>, pos: &BlockPos, tree_height: i3
     let stem_state = stem_props.to_state_id(&Block::MUSHROOM_STEM);
     for i in 0..tree_height {
         let stem_pos = BlockPos::new(pos.0.x, pos.0.y + i, pos.0.z);
-        place_mushroom_block(world, &stem_pos, stem_state);
+        blocks.push((stem_pos, stem_state));
     }
 }
 
-fn place_huge_red_mushroom(world: &Arc<World>, pos: &BlockPos, tree_height: i32) {
+fn place_huge_red_mushroom(blocks: &mut Blocks, pos: &BlockPos, tree_height: i32) {
     let radius = 2;
     for i in (tree_height - 3)..=tree_height {
         let j = if i < tree_height { radius } else { radius - 1 };
@@ -194,7 +196,7 @@ fn place_huge_red_mushroom(world: &Arc<World>, pos: &BlockPos, tree_height: i32)
                 };
                 let state_id = props.to_state_id(&Block::RED_MUSHROOM_BLOCK);
                 let cap_pos = BlockPos::new(pos.0.x + l, pos.0.y + i, pos.0.z + m);
-                place_mushroom_block(world, &cap_pos, state_id);
+                blocks.push((cap_pos, state_id));
             }
         }
     }
@@ -210,7 +212,7 @@ fn place_huge_red_mushroom(world: &Arc<World>, pos: &BlockPos, tree_height: i32)
     let stem_state = stem_props.to_state_id(&Block::MUSHROOM_STEM);
     for i in 0..tree_height {
         let stem_pos = BlockPos::new(pos.0.x, pos.0.y + i, pos.0.z);
-        place_mushroom_block(world, &stem_pos, stem_state);
+        blocks.push((stem_pos, stem_state));
     }
 }
 

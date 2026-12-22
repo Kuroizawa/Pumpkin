@@ -218,8 +218,7 @@ impl TreeGrower {
         if !tree.generate(&**portal, &mut cache, random, pos) {
             return false;
         }
-        cache.apply();
-        true
+        cache.apply_fertilized(pos)
     }
 
     #[must_use]
