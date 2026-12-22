@@ -512,9 +512,9 @@ impl EntityBase for ItemFrameEntity {
     fn damage_with_context(
         &self,
         _caller: &dyn EntityBase,
-        _amount: f32,
+        amount: f32,
         damage_type: DamageType,
-        _position: Option<Vector3<f64>>,
+        position: Option<Vector3<f64>>,
         source: Option<&dyn EntityBase>,
         cause: Option<&dyn EntityBase>,
     ) -> bool {
@@ -532,6 +532,14 @@ impl EntityBase for ItemFrameEntity {
             && !damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_EXPLOSION)
             && !self.get_item().is_empty();
         if remove_item {
+            // Only the item falls out, so this is damage and not a break of the frame.
+            if self
+                .entity
+                .fire_damage_events(amount, damage_type, position, source, cause)
+                .is_none()
+            {
+                return false;
+            }
             self.drop_item(cause, false);
         } else {
             if super::mob_damage_blocked(&self.entity, cause)

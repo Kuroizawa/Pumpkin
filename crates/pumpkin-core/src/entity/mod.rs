@@ -3330,6 +3330,98 @@ impl Entity {
         self.velocity.store(velocity + knockback);
     }
 
+    /// Fires `EntityDamageEvent`, then the one for the attacking entity or block.
+    /// -> `None` if cancelled, else the damage
+    pub(crate) fn fire_damage_events(
+        &self,
+        amount: f32,
+        damage_type: DamageType,
+        position: Option<Vector3<f64>>,
+        source: Option<&dyn EntityBase>,
+        cause: Option<&dyn EntityBase>,
+    ) -> Option<f32> {
+        // Like vanilla, negative damage is still a hit, just of zero.
+        let mut amount = amount.max(0.0);
+
+        let event_world = self.world.load_full();
+        let mut damage_event =
+            crate::plugin::api::events::entity::entity_damage::EntityDamageEvent::new(
+                event_world.clone(),
+                self.entity_id,
+                damage_type,
+                amount,
+            );
+        if let Some(server) = event_world.server.upgrade() {
+            damage_event = server.plugin_manager.fire_blocking(&server, damage_event);
+        }
+        if damage_event.cancelled {
+            return None;
+        }
+        amount = damage_event.damage;
+
+        if let Some(damager) = source.or(cause) {
+            let shooter_uuid = cause
+                .filter(|c| {
+                    source.is_some_and(|s| s.get_entity().entity_id != c.get_entity().entity_id)
+                })
+                .map(|c| c.get_entity().entity_uuid);
+            let mut by_entity_event =
+                crate::plugin::api::events::entity::entity_damage_by_entity::EntityDamageByEntityEvent {
+                    world: event_world.clone(),
+                    entity_id: self.entity_id,
+                    damager_id: damager.get_entity().entity_id,
+                    shooter_uuid,
+                    damage: amount,
+                    cause: format!("{damage_type:?}"),
+                    cancelled: false,
+                };
+            if let Some(server) = event_world.server.upgrade() {
+                by_entity_event = server
+                    .plugin_manager
+                    .fire_blocking(&server, by_entity_event);
+            }
+            if by_entity_event.cancelled {
+                return None;
+            }
+            amount = by_entity_event.damage;
+        } else if position.is_some()
+            || matches!(
+                damage_type,
+                DamageType::CACTUS
+                    | DamageType::SWEET_BERRY_BUSH
+                    | DamageType::CAMPFIRE
+                    | DamageType::HOT_FLOOR
+                    | DamageType::STALAGMITE
+            )
+        {
+            let damager_pos = position.map(|p| {
+                BlockPos(Vector3::new(
+                    p.x.floor() as i32,
+                    p.y.floor() as i32,
+                    p.z.floor() as i32,
+                ))
+            });
+            let mut by_block_event =
+                crate::plugin::api::events::entity::entity_damage_by_block::EntityDamageByBlockEvent {
+                    world: event_world.clone(),
+                    entity_id: self.entity_id,
+                    damager_pos,
+                    damage: amount,
+                    cause: format!("{damage_type:?}"),
+                    cancelled: false,
+                };
+            if let Some(server) = event_world.server.upgrade() {
+                by_block_event = server.plugin_manager.fire_blocking(&server, by_block_event);
+            }
+            if by_block_event.cancelled {
+                return None;
+            }
+            amount = by_block_event.damage;
+        }
+
+        Some(amount)
+    }
+
     /// Fires `EntityKnockbackEvent`, then `EntityKnockbackByEntityEvent` with an attacker
     /// -> `None` if cancelled, else the velocity change
     pub fn fire_knockback_events(
