@@ -12,6 +12,7 @@ use crate::{
         OnEntityCollisionArgs, OnPlaceArgs, OnScheduledTickArgs, OnStateReplacedArgs, PlacedArgs,
     },
     entity::EntityBase,
+    plugin::api::events::entity::entity_interact::EntityInteractEvent,
     world::World,
 };
 
@@ -45,6 +46,9 @@ impl BlockBehaviour for TripwireBlock {
             || args
                 .world
                 .is_block_tick_scheduled(args.position, args.block)
+            || args.world.cancelled_by_plugin(|| {
+                EntityInteractEvent::new(args.entity.get_entity().entity_id, *args.position)
+            })
         {
             return;
         }

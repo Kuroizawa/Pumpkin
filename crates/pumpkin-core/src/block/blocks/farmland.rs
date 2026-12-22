@@ -4,6 +4,7 @@ use crate::block::{
     BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnLandedUponArgs, OnPlaceArgs,
     OnScheduledTickArgs, PathComputationType, RandomTickArgs,
 };
+use crate::plugin::api::events::entity::entity_change_block::EntityChangeBlockEvent;
 use crate::world::World;
 use pumpkin_data::block_properties::FarmlandLikeProperties;
 use pumpkin_data::tag;
@@ -75,7 +76,16 @@ impl BlockBehaviour for FarmlandBlock {
                     |player| !args.world.is_in_spawn_protection(player, &pos),
                 );
                 let dim = entity.entity_dimension.load();
-                if can_trample && dim.width * dim.width * dim.height > 0.512 {
+                if can_trample
+                    && dim.width * dim.width * dim.height > 0.512
+                    && !args.world.cancelled_by_plugin(|| {
+                        EntityChangeBlockEvent::new(
+                            entity.entity_id,
+                            pos,
+                            Block::DIRT.to_resource_location(),
+                        )
+                    })
+                {
                     args.world.set_block_state(
                         &pos,
                         Block::DIRT.default_state.id,

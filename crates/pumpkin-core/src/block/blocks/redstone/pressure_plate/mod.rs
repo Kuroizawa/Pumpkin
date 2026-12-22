@@ -11,6 +11,7 @@ use pumpkin_world::{
 
 use crate::{
     block::{OnEntityCollisionArgs, OnStateReplacedArgs},
+    plugin::api::events::entity::entity_interact::EntityInteractEvent,
     world::World,
 };
 
@@ -36,7 +37,11 @@ pub(crate) trait PressurePlate {
             return;
         }
         let output = self.get_redstone_output(args.block, args.state.id);
-        if output == 0 {
+        if output == 0
+            && !args.world.cancelled_by_plugin(|| {
+                EntityInteractEvent::new(args.entity.get_entity().entity_id, *args.position)
+            })
+        {
             self.update_plate_state(args.world, args.position, args.block, args.state, output);
         }
     }
