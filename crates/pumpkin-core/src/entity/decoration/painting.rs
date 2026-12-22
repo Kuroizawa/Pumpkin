@@ -324,11 +324,12 @@ impl EntityBase for PaintingEntity {
         _amount: f32,
         damage_type: DamageType,
         _position: Option<Vector3<f64>>,
-        _source: Option<&dyn EntityBase>,
+        source: Option<&dyn EntityBase>,
         cause: Option<&dyn EntityBase>,
     ) -> bool {
         if self.entity.is_invulnerable_to(&damage_type, cause)
             || super::mob_damage_blocked(&self.entity, cause)
+            || super::hanging_break_cancelled(&self.entity, source, cause)
         {
             return false;
         }

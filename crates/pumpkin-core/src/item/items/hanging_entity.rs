@@ -3,12 +3,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::block::registry::BlockActionResult;
-use crate::entity::Entity;
 use crate::entity::decoration::item_frame::ItemFrameEntity;
 use crate::entity::decoration::painting::PaintingEntity;
 use crate::entity::player::Player;
+use crate::entity::{Entity, EntityBase};
 use crate::item::{ItemBehaviour, ItemMetadata};
+use crate::plugin::api::events::hanging::HangingPlaceEvent;
 use crate::server::Server;
+use crate::world::World;
 use pumpkin_data::data_component_impl::PaintingVariantImpl;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::game_event::GameEvent;
@@ -22,6 +24,19 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 
 pub struct HangingEntityItem;
+
+fn place_cancelled(
+    world: &World,
+    entity: Arc<dyn EntityBase>,
+    player: &Player,
+    support: BlockPos,
+    face: BlockDirection,
+) -> bool {
+    world.cancelled_by_plugin(|| {
+        let player = world.get_player_by_uuid(player.gameprofile.id);
+        HangingPlaceEvent::new(entity, player, support, face)
+    })
+}
 
 impl ItemMetadata for HangingEntityItem {
     fn ids() -> Box<[u16]> {
@@ -90,6 +105,9 @@ impl ItemBehaviour for HangingEntityItem {
                 painting.as_ref(),
                 Some(player),
             );
+            if place_cancelled(&world, painting.clone(), player, location, face) {
+                return BlockActionResult::Fail;
+            }
             world.play_sound(
                 Sound::EntityPaintingPlace,
                 SoundCategory::Blocks,
@@ -141,6 +159,9 @@ impl ItemBehaviour for HangingEntityItem {
             frame.set_facing(face);
             let sound = frame.get_place_sound();
             let frame_arc = Arc::new(frame);
+            if place_cancelled(&world, frame_arc.clone(), player, location, face) {
+                return BlockActionResult::Fail;
+            }
             world.play_sound(sound, SoundCategory::Blocks, &frame_pos);
             world.emit_game_event(GameEvent::EntityPlace.name(), frame_pos);
             world.spawn_entity(frame_arc);

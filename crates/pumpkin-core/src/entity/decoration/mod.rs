@@ -18,6 +18,9 @@ fn attachment_ignores_explosion(
 }
 
 use super::EntityBase;
+use crate::plugin::api::events::hanging::{
+    hanging_break::HangingBreakEvent, hanging_break_by_entity::HangingBreakByEntityEvent,
+};
 use crate::world::game_event::GameEventContext;
 use pumpkin_data::game_event::GameEvent;
 use std::sync::{Arc, OnceLock};
@@ -36,6 +39,27 @@ fn mob_damage_blocked(entity: &super::Entity, cause: Option<&dyn EntityBase>) ->
             .load()
             .game_rules
             .mob_griefing
+}
+
+/// Fires `HangingBreakEvent`, then `HangingBreakByEntityEvent` if an entity is to blame.
+/// Returns whether a plugin keeps the hanging entity in place.
+fn hanging_break_cancelled(
+    hanging: &super::Entity,
+    source: Option<&dyn EntityBase>,
+    cause: Option<&dyn EntityBase>,
+) -> bool {
+    let world = hanging.world.load_full();
+    let Some(entity) = world.get_entity_by_id(hanging.entity_id) else {
+        return false;
+    };
+    // An exploding entity can be gone from the world already.
+    let remover = cause
+        .or(source)
+        .and_then(|remover| world.get_entity_by_id(remover.get_entity().entity_id));
+    world.cancelled_by_plugin(|| HangingBreakEvent::new(entity.clone(), remover.clone()))
+        || remover.is_some_and(|remover| {
+            world.cancelled_by_plugin(|| HangingBreakByEntityEvent::new(entity, remover))
+        })
 }
 
 fn kill_with_damage(

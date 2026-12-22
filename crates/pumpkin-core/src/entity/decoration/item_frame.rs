@@ -515,7 +515,7 @@ impl EntityBase for ItemFrameEntity {
         _amount: f32,
         damage_type: DamageType,
         _position: Option<Vector3<f64>>,
-        _source: Option<&dyn EntityBase>,
+        source: Option<&dyn EntityBase>,
         cause: Option<&dyn EntityBase>,
     ) -> bool {
         let fixed = self.is_fixed();
@@ -535,6 +535,7 @@ impl EntityBase for ItemFrameEntity {
             self.drop_item(cause, false);
         } else {
             if super::mob_damage_blocked(&self.entity, cause)
+                || super::hanging_break_cancelled(&self.entity, source, cause)
                 || !super::kill_with_damage(self, &self.last_damage, cause)
             {
                 return false;
