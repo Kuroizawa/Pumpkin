@@ -1,6 +1,7 @@
 use crate::entity::projectile::owner::ProjectileOwner;
 use std::sync::atomic::Ordering;
 
+use pumpkin_data::Block;
 use pumpkin_data::damage::DamageType;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::vector3::Vector3;
@@ -12,6 +13,7 @@ use crate::{
         Entity, EntityBase,
         projectile::{HurtingProjectile, ProjectileHit, ThrownItemEntity},
     },
+    plugin::api::events::block::block_ignite::BlockIgniteEvent,
     server::Server,
 };
 
@@ -126,7 +128,15 @@ impl EntityBase for SmallFireballEntity {
                 let griefing = world.level_info.load().game_rules.mob_griefing;
                 if owner.as_ref().is_none_or(|owner| owner.get_mob().is_none()) || griefing {
                     let fire_pos = pos.offset(face.to_offset());
-                    if world.get_block_state(&fire_pos).is_air() {
+                    let shooter = || {
+                        let id = owner.as_ref()?.get_player()?.gameprofile.id;
+                        world.get_player_by_uuid(id)
+                    };
+                    if world.get_block_state(&fire_pos).is_air()
+                        && !world.cancelled_by_plugin(|| {
+                            BlockIgniteEvent::new(fire_pos, &Block::FIRE, shooter())
+                        })
+                    {
                         let fire = FireBlockBase::get_fire_type(&world, &fire_pos);
                         let state = FireBlock.get_state_for_position(&world, &fire, &fire_pos);
                         world.set_block_state(&fire_pos, state, BlockFlags::NOTIFY_ALL);

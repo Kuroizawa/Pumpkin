@@ -7,6 +7,7 @@ use crate::{
         fluid::FluidBehaviour,
     },
     entity::EntityBase,
+    plugin::api::events::block::block_ignite::BlockIgniteEvent,
     world::World,
 };
 use pumpkin_data::fluid::FlowingFluidProperties;
@@ -91,6 +92,9 @@ impl FlowingLava {
         } else {
             FireBlock.get_state_for_position(world.as_ref(), &Block::FIRE, state_pos)
         };
+        if world.cancelled_by_plugin(|| BlockIgniteEvent::new(*fire_pos, &Block::LAVA, None)) {
+            return;
+        }
         world.set_block_state(fire_pos, fire_state_id, BlockFlags::NOTIFY_ALL);
     }
 
