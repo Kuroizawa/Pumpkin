@@ -35,6 +35,7 @@ use pumpkin_world::world::WorldPortalExt;
 use pumpkin_world::world_info::data_files::read_world_gen_settings;
 use tracing::{debug, error, info, warn};
 
+use pumpkin_data::translation;
 use pumpkin_protocol::java::client::login::CEncryptionRequest;
 use pumpkin_protocol::java::client::play::{CChangeDifficulty, CPlayerInfoUpdate, CTabList};
 use pumpkin_protocol::{BClientPacket, ClientPacket, java::client::config::CPluginMessage};
@@ -75,6 +76,7 @@ pub mod scheduler;
 pub mod seasonal_events;
 pub mod server_test_manager;
 pub mod session_key_exchange;
+pub(crate) mod sessions;
 pub mod structure_editor;
 mod test_environment;
 pub mod tick_rate_manager;
@@ -162,6 +164,8 @@ pub struct Server {
     /// neither world's list for a moment, and scoreboard packets must still reach it, as
     /// vanilla sends them to every player of its `PlayerList`.
     pub(crate) players: ArcSwap<Vec<Arc<Player>>>,
+    /// Players who are online, or whose data is still being saved.
+    pub(crate) sessions: sessions::Sessions,
     /// Manages all maps on the server
     pub map_manager: Arc<MapManager>,
     /// The default gamemode when a player joins the server (reset every restart)
@@ -406,6 +410,7 @@ impl Server {
             bossbars: std::sync::Mutex::new(CustomBossbars::new()),
             scoreboard: Arc::default(),
             players: ArcSwap::default(),
+            sessions: sessions::Sessions::default(),
             map_manager: Arc::new(MapManager::new(
                 world_path.clone(),
                 level_info.load().map_id,
@@ -1157,6 +1162,21 @@ impl Server {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .gamemode;
 
+        // Before reading the data: the previous session may still have to write it.
+        let Some(claim) = self.sessions.claim(profile.id) else {
+            warn!("Refused a second session of {}", profile.name);
+            self.spawn_task(async move {
+                let message = TextComponent::translate_cross(
+                    translation::java::MULTIPLAYER_DISCONNECT_DUPLICATE_LOGIN,
+                    translation::bedrock::DISCONNECTIONSCREEN_LOGGEDINOTHERLOCATION,
+                    [],
+                );
+                client
+                    .kick(DisconnectReason::LoggedInOtherLocation, message)
+                    .await;
+            });
+            return None;
+        };
         let (world, nbt) = self.load_player_world(&profile.id)?;
 
         let mut player = Player::new(
@@ -1201,7 +1221,34 @@ impl Server {
             advancements.player = Arc::downgrade(&player);
         };
 
-        self.admit_new_player(player, world, config)
+        *player
+            .session_claim
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(claim);
+        let admitted = self.admit_new_player(player.clone(), world, config);
+        if admitted.is_none() {
+            player.end_session();
+        }
+        admitted
+    }
+
+    /// Waits for the previous session of a player to be saved. Returns `false` when they are
+    /// still online, or when saving takes too long.
+    pub(crate) async fn previous_session_ended(&self, id: uuid::Uuid) -> bool {
+        // A connection that was just lost still looks open for a moment.
+        const NOTICED: Duration = Duration::from_secs(1);
+        const SAVED: Duration = Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
+        while self.sessions.is_claimed(id) {
+            let playing = self
+                .get_player_by_uuid(id)
+                .is_some_and(|player| !player.client.closed());
+            if start.elapsed() >= if playing { NOTICED } else { SAVED } {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
     }
 
     fn admit_new_player(
@@ -1412,6 +1459,7 @@ impl Server {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove_player(player);
         self.forget_player(player);
+        player.end_session();
         // Break the Arc cycle between the player and its client.
         player.client.clear_player();
     }

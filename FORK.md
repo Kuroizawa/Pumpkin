@@ -17,6 +17,9 @@ change with its date and author.
   - fire from lava, lightning and small fireballs, and lightning strikes
   - growing trees, huge mushrooms and moss, where plugins can also remove single blocks
   - the area push of a mace smash
+- **One session per player**: a second login with the same UUID is refused with `duplicate_login`
+  until the first session has ended and its player data is saved. Without this, two sessions could
+  load the same saved inventory and duplicate items.
 
 ## License
 

@@ -834,6 +834,8 @@ pub struct Player {
     pub hidden_players: Mutex<std::collections::HashSet<uuid::Uuid>>,
     pub advancements: Arc<Mutex<PlayerAdvancement>>,
     pending_kills: tokio::sync::RwLock<PendingKills>,
+    /// Held until the data of this session is saved.
+    pub(crate) session_claim: std::sync::Mutex<Option<crate::server::sessions::SessionClaim>>,
     disconnecting_simulated: AtomicBool,
     pub enchantment_seed: AtomicI32,
     /// Ticks spent gliding, vanilla `fallFlyTicks`
@@ -1071,6 +1073,7 @@ impl Player {
             shoulders: Mutex::new(shoulders::Shoulders::default()),
             config: ArcSwap::new(Arc::new(config)),
             pending_kills: tokio::sync::RwLock::default(),
+            session_claim: std::sync::Mutex::default(),
             disconnecting_simulated: AtomicBool::new(false),
             advancements: Arc::new(Mutex::new(
                 server
@@ -1630,6 +1633,14 @@ impl Player {
         };
         server.remove_player(self);
         result
+    }
+
+    /// Lets the player log in again. Only call this once their data is saved.
+    pub(crate) fn end_session(&self) {
+        self.session_claim
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     // The connection task waits for in-flight rewards. A reward callback

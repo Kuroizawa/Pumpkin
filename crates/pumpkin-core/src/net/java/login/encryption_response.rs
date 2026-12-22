@@ -201,6 +201,17 @@ impl PendingConnection {
         server: &Arc<Server>,
         profile: &GameProfile,
     ) -> Option<PacketHandlerResult> {
+        // Every way to log in ends here, also those that never checked who is online.
+        if !server.previous_session_ended(profile.id).await {
+            self.kick(TextComponent::translate_cross(
+                translation::java::MULTIPLAYER_DISCONNECT_DUPLICATE_LOGIN,
+                translation::bedrock::DISCONNECTIONSCREEN_LOGGEDINOTHERLOCATION,
+                [],
+            ))
+            .await;
+            return Some(PacketHandlerResult::Stop);
+        }
+
         let mut pre_login_event =
             crate::plugin::api::events::player::async_player_pre_login::AsyncPlayerPreLoginEvent {
                 player_name: profile.name.clone(),
