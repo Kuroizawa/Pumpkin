@@ -363,9 +363,9 @@ impl EntityBase for ArmorStandEntity {
     fn damage_with_context(
         &self,
         _caller: &dyn EntityBase,
-        _amount: f32,
+        amount: f32,
         damage_type: DamageType,
-        _position: Option<Vector3<f64>>,
+        position: Option<Vector3<f64>>,
         source: Option<&dyn EntityBase>,
         cause: Option<&dyn EntityBase>,
     ) -> bool {
@@ -392,6 +392,13 @@ impl EntityBase for ArmorStandEntity {
         }
 
         if entity.is_invulnerable_to(&damage_type, cause) || self.is_invisible() || self.is_marker()
+        {
+            return false;
+        }
+
+        if entity
+            .fire_damage_events(amount, damage_type, position, source, cause)
+            .is_none()
         {
             return false;
         }
