@@ -4270,6 +4270,14 @@ impl World {
         {
             lightning.set_visual_only(is_trap);
         }
+        if self.cancelled_by_plugin(|| {
+            crate::plugin::api::events::world::lightning_strike::LightningStrikeEvent::new(
+                bolt.get_entity().pos.load(),
+                is_trap,
+            )
+        }) {
+            return;
+        }
         self.spawn_entity(bolt);
     }
 

@@ -10,6 +10,7 @@ use crate::entity::lightning::LightningBoltEntity;
 use crate::entity::mob::spawn::{EntitySpawnReason, finalize_spawn};
 use crate::entity::player::Player;
 use crate::entity::{Entity, EntityBase};
+use crate::plugin::api::events::world::lightning_strike::LightningStrikeEvent;
 use crate::world::World;
 
 /// Enchantment entity effect that summons an entity (such as lightning) at a given position.
@@ -52,10 +53,13 @@ impl SummonEntityEffect {
             crate::entity::r#type::from_type(entity_type, position, world, Uuid::new_v4());
         finalize_spawn(&spawned, world, EntitySpawnReason::Triggered, None);
 
-        if let Some(bolt) = spawned.cast_any().downcast_ref::<LightningBoltEntity>()
-            && let Some(player) = owner
-        {
-            bolt.set_cause(Some(player));
+        if let Some(bolt) = spawned.cast_any().downcast_ref::<LightningBoltEntity>() {
+            if let Some(player) = owner {
+                bolt.set_cause(Some(player));
+            }
+            if world.cancelled_by_plugin(|| LightningStrikeEvent::new(position, false)) {
+                return None;
+            }
         }
 
         world.spawn_entity(spawned.clone());
