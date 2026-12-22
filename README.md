@@ -1,3 +1,6 @@
+> [!NOTE]
+> This is an **unofficial, modified fork** of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin). It is not affiliated with or endorsed by the Pumpkin project. See [FORK.md](FORK.md) for the changes. Please report problems with this fork here, not to the Pumpkin team.
+
 <div align="center">
 
 # Pumpkin
