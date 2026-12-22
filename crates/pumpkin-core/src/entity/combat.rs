@@ -124,6 +124,11 @@ pub fn mace_smash_knockback(world: &World, attacker: &dyn EntityBase, victim: &d
             let push = direction.normalize() * power;
             let velocity = Vector3::new(push.x, f64::from(0.7f32), push.z);
             let entity = nearby.get_entity();
+            let Some(velocity) =
+                entity.fire_knockback_events(power, velocity, Some(attacker.get_entity()))
+            else {
+                continue;
+            };
             if let Some(player) = nearby.get_player() {
                 player.set_velocity(entity.velocity.load() + velocity);
             } else if nearby.apply_push_impulse(velocity) {
