@@ -1,6 +1,8 @@
 use crate::block::blocks::infested::InfestedBlock;
 use crate::block::entities::piston::PistonBlockEntity;
 use crate::block::entities::{BlockEntity, block_entity_from_nbt};
+use crate::net::chunk_sender::ChunkPacketCache;
+use crate::net::java::chunk_data::anti_xray::{AntiXray, AntiXraySettings};
 use crate::world::redstone::moving_blocks::MovingBlocks;
 use crossbeam::channel::Receiver;
 use dashmap::{DashMap, DashSet};
@@ -95,7 +97,7 @@ use pumpkin_data::fluid::FluidState;
 use pumpkin_data::game_rules::{GameRule, GameRuleValue};
 use pumpkin_data::noise_settings::NoiseSettings;
 use pumpkin_data::{
-    Block, BlockStateId,
+    Block, BlockId, BlockStateId,
     entity::{EntityStatus, EntityType},
     fluid::Fluid,
     item_stack::ItemStack,
@@ -362,7 +364,7 @@ pub struct World {
     /// Block ticks drained for the current tick that have not yet run (vanilla `LevelTicks.toRunThisTickSet`).
     pending_block_ticks_this_tick: DashSet<(BlockPos, pumpkin_data::BlockId)>,
     /// A map of unsent block changes, keyed by block position.
-    unsent_block_changes: std::sync::Mutex<HashMap<BlockPos, BlockStateId>>,
+    unsent_block_changes: std::sync::Mutex<FxHashMap<BlockPos, PendingBlockUpdate>>,
     /// Persisted vanilla POI storage for portals, test controllers, and other block POIs.
     pub portal_poi: std::sync::Mutex<portal::PortalPoiStorage>,
     pending_portal_teleports: crossbeam::queue::SegQueue<PendingPortalTeleport>,
@@ -409,7 +411,8 @@ pub struct World {
     pub custom_data: std::sync::Mutex<NbtCompound>,
     /// Persistent custom data for block entities at specific positions
     pub custom_block_entity_data: DashMap<BlockPos, NbtCompound>,
-    pub(crate) encoded_chunk_cache: DashMap<Vector2<i32>, crate::net::chunk_sender::EncodedChunk>,
+    pub(crate) encoded_chunk_cache: ChunkPacketCache,
+    pub(crate) anti_xray: ArcSwap<AntiXraySettings>,
     /// Entity tracker responsible for tracking entity visibility and sending delta/status packets to watchers.
     pub entity_tracker: entity_tracker::EntityTracker,
 }
@@ -432,6 +435,18 @@ impl Eq for World {}
 struct BlockChange {
     previous: BlockStateId,
     outgoing_entity: Option<Arc<dyn BlockEntity>>,
+}
+
+enum PendingBlockUpdate {
+    Change(BlockStateId),
+    Reveal(u8),
+}
+
+#[derive(Default)]
+struct SectionBlockUpdates {
+    blocks: Vec<(BlockPos, BlockStateId)>,
+    // Java-only reveals follow real updates in the same section packet.
+    bedrock_len: usize,
 }
 
 fn detach_before_callbacks(old: &Block, new: &Block) -> bool {
@@ -590,6 +605,7 @@ impl World {
                 300,
             )),
             level_time: std::sync::Mutex::new(level_time),
+            anti_xray: AntiXraySettings::for_world(&server, &dimension),
             dimension,
             weather: std::sync::Mutex::new(Weather::new()),
             sleep_status: std::sync::Mutex::new(sleep_status::SleepStatus::default()),
@@ -599,7 +615,7 @@ impl World {
             synced_block_event_queue: std::sync::Mutex::new(RingSet::default()),
             handling_tick: std::sync::atomic::AtomicBool::new(false),
             pending_block_ticks_this_tick: DashSet::new(),
-            unsent_block_changes: std::sync::Mutex::new(HashMap::new()),
+            unsent_block_changes: std::sync::Mutex::default(),
             portal_poi: std::sync::Mutex::new(portal_poi),
             pending_portal_teleports: crossbeam::queue::SegQueue::new(),
             pending_mounts: crossbeam::queue::SegQueue::new(),
@@ -631,7 +647,7 @@ impl World {
             wet_vein_retries: crossbeam::queue::SegQueue::new(),
             custom_data: std::sync::Mutex::new(custom_data),
             custom_block_entity_data: DashMap::new(),
-            encoded_chunk_cache: DashMap::new(),
+            encoded_chunk_cache: ChunkPacketCache::default(),
             entity_tracker: entity_tracker::EntityTracker::new(),
         }
     }
@@ -2570,6 +2586,13 @@ impl World {
             .collect()
     }
 
+    pub(crate) fn clear_chunk_packet_caches(&self) {
+        self.encoded_chunk_cache.clear();
+        if let Some(anti_xray) = &self.anti_xray.load().rules {
+            anti_xray.encoded_chunks.clear();
+        }
+    }
+
     #[expect(clippy::too_many_lines)]
     pub fn tick(self: &Arc<Self>, server: &Arc<Server>) {
         let start = std::time::Instant::now();
@@ -2637,7 +2660,7 @@ impl World {
         players.par_iter().for_each(|player| {
             player.tick(server);
         });
-        self.encoded_chunk_cache.clear();
+        self.clear_chunk_packet_caches();
         // Vanilla `ServerPlayer.pushEntities`: one player after another, not while frozen
         if server.tick_rate_manager.runs_normally() {
             for player in players.iter() {
@@ -3005,7 +3028,53 @@ impl World {
         self.unsent_block_changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(position, block_state_id);
+            .insert(position, PendingBlockUpdate::Change(block_state_id));
+    }
+
+    fn reveal_after_block_change(&self, position: BlockPos, old: BlockStateId, new: BlockStateId) {
+        if let Some(anti_xray) = &self.anti_xray.load().rules
+            && anti_xray.is_solid(old)
+            && !anti_xray.is_solid(new)
+        {
+            self.queue_reveals(position, anti_xray);
+        }
+    }
+
+    pub(crate) fn reveal_nearby_blocks(&self, position: BlockPos) {
+        if let Some(anti_xray) = &self.anti_xray.load().rules {
+            self.queue_reveals(position, anti_xray);
+        }
+    }
+
+    fn queue_reveals(&self, position: BlockPos, anti_xray: &AntiXray) {
+        let radius = anti_xray.update_radius;
+        if radius <= 0
+            || position.0.y >= anti_xray.max_block_height.saturating_add(radius)
+            || self.players.load().is_empty()
+            || !self.level.is_chunk_loaded(&position.chunk_position())
+        {
+            return;
+        }
+
+        // Resolve the real state at flush time. A reveal must never replace a queued change.
+        let mut pending = self
+            .unsent_block_changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for pos in BlockPos::iterate_outwards(position, radius, radius, radius).skip(1) {
+            let distance = pos.manhattan_distance(position);
+            if distance > radius {
+                break;
+            }
+            // The radius may shrink before the tick flushes these updates.
+            let distance = distance as u8;
+            let entry = pending
+                .entry(pos)
+                .or_insert(PendingBlockUpdate::Reveal(distance));
+            if let PendingBlockUpdate::Reveal(nearest) = entry {
+                *nearest = (*nearest).min(distance);
+            }
+        }
     }
 
     /// Queues block state changes for broadcast to nearby players.
@@ -3017,16 +3086,14 @@ impl World {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (pos, state_id) in changes {
-            guard.insert(*pos, *state_id);
+            guard.insert(*pos, PendingBlockUpdate::Change(*state_id));
         }
     }
 
     #[expect(clippy::too_many_lines)]
     pub fn flush_block_updates(&self) {
-        let mut block_state_updates_by_chunk_section: HashMap<
-            Vector3<i32>,
-            Vec<(BlockPos, BlockStateId)>,
-        > = HashMap::new();
+        let mut block_state_updates_by_chunk_section =
+            FxHashMap::<Vector3<i32>, SectionBlockUpdates>::default();
         let changes = {
             let mut guard = self
                 .unsent_block_changes
@@ -3034,42 +3101,59 @@ impl World {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
-        for (position, block_state_id) in changes {
+        let settings = self.anti_xray.load();
+        for (position, update) in changes {
+            let block_state_id = match update {
+                PendingBlockUpdate::Change(id) => id,
+                PendingBlockUpdate::Reveal(distance) => {
+                    let Some(rules) = settings.rules.as_ref() else {
+                        continue;
+                    };
+                    if i32::from(distance) > rules.update_radius
+                        || position.0.y >= rules.max_block_height
+                    {
+                        continue;
+                    }
+                    let Some(id) = self.get_block_state_id_if_loaded(&position) else {
+                        continue;
+                    };
+                    if !rules.is_target(id) {
+                        continue;
+                    }
+                    id
+                }
+            };
             let chunk_section = chunk_section_from_pos(&position);
-            block_state_updates_by_chunk_section
+            let section = block_state_updates_by_chunk_section
                 .entry(chunk_section)
-                .or_default()
-                .push((position, block_state_id));
+                .or_default();
+            let index = section.blocks.len();
+            section.blocks.push((position, block_state_id));
+            if matches!(update, PendingBlockUpdate::Change(_)) {
+                if section.bedrock_len < index {
+                    section.blocks.swap(index, section.bedrock_len);
+                }
+                section.bedrock_len += 1;
+            }
         }
 
-        // TODO: only send packet to players who have the chunks loaded
+        let rules = settings.rules.clone();
+        drop(settings);
         // TODO: Send light updates to update the wire directly next to a broken block
-        for (chunk_section, updates) in block_state_updates_by_chunk_section {
-            if updates.is_empty() {
-                continue;
-            }
+        for (chunk_section, section) in block_state_updates_by_chunk_section {
+            let updates = section.blocks;
+            let (changes, reveals) = updates.split_at(section.bedrock_len);
             let chunk_pos = Vector2::new(chunk_section.x, chunk_section.z);
-            if updates.len() == 1 {
+            if updates.len() == 1 && !changes.is_empty() {
                 let (block_pos, block_state_id) = updates[0];
+                let packet =
+                    CBlockUpdate::new(block_pos, i32::from(block_state_id.as_u16()).into());
                 let be_block_id = BlockState::to_be_network_id(block_state_id);
                 self.broadcast_to_chunk_editioned(
                     chunk_pos,
-                    &CBlockUpdate::new(block_pos, i32::from(block_state_id.as_u16()).into()),
+                    &packet,
                     &pumpkin_protocol::bedrock::client::CUpdateBlock::new(block_pos, be_block_id),
                 );
-                if let Some(block_entity) = self.get_block_entity(&block_pos)
-                    && let Some(nbt) = block_entity.update_packet_nbt()
-                {
-                    let bytes = pumpkin_nbt::Nbt::from(nbt).write_unnamed();
-                    self.broadcast_to_chunk(
-                        chunk_pos,
-                        &CBlockEntityData::new(
-                            block_pos,
-                            VarInt(block_entity.get_id() as i32),
-                            bytes.as_ref().into(),
-                        ),
-                    );
-                }
                 if let Some(data) = self.bedrock_block_entity_data(block_state_id, block_pos) {
                     self.broadcast_to_chunk_bedrock(
                         chunk_pos,
@@ -3079,6 +3163,13 @@ impl World {
             } else {
                 let players = self.players.load();
                 let mut java_recipients = Vec::new();
+                let mut changes_only = Vec::new();
+                let active = rules.as_ref().filter(|_| !reveals.is_empty());
+                if let Some(rules) = active {
+                    // New requests must not join a snapshot taken before this opening.
+                    // Already reserved copies are corrected per recipient below.
+                    rules.encoded_chunks.invalidate(chunk_pos);
+                }
 
                 let recipients = players.iter().filter(|p| {
                     p.watched_section
@@ -3087,7 +3178,7 @@ impl World {
                 });
 
                 let mut bedrock_packets = Vec::new();
-                for (block_pos, block_state_id) in &updates {
+                for (block_pos, block_state_id) in changes {
                     let be_block_id = BlockState::to_be_network_id(*block_state_id);
                     let update_packet = pumpkin_protocol::bedrock::client::CUpdateBlock::new(
                         *block_pos,
@@ -3102,7 +3193,30 @@ impl World {
                 let mut bedrock_recipients = Vec::new();
                 for p in recipients {
                     match p.client.as_ref() {
-                        ClientPlatform::Java(java_client) => java_recipients.push(java_client),
+                        ClientPlatform::Java(java_client) => {
+                            if let Some(rules) = active {
+                                let mut sender = p
+                                    .chunk_sender
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if !std::ptr::eq(p.world().as_ref(), self) {
+                                    continue;
+                                }
+                                if sender.defer_reveals(
+                                    chunk_pos,
+                                    changes,
+                                    reveals,
+                                    rules,
+                                    &self.level.loaded_chunks,
+                                ) {
+                                    if !changes.is_empty() {
+                                        changes_only.push(java_client);
+                                    }
+                                    continue;
+                                }
+                            }
+                            java_recipients.push(java_client);
+                        }
                         ClientPlatform::Bedrock(be_client) => {
                             bedrock_recipients.push(be_client);
                         }
@@ -3123,30 +3237,18 @@ impl World {
                     }
                 }
 
-                Self::broadcast_java_clients(
-                    &CMultiBlockUpdate::new(&updates),
-                    java_recipients.into_iter(),
-                );
-
-                for (block_pos, _) in &updates {
-                    if let Some(block_entity) = self.get_block_entity(block_pos)
-                        && let Some(nbt) = block_entity.update_packet_nbt()
-                    {
-                        let bytes = pumpkin_nbt::Nbt::from(nbt).write_unnamed();
-                        self.broadcast_to_chunk(
-                            chunk_pos,
-                            &CBlockEntityData::new(
-                                *block_pos,
-                                VarInt(block_entity.get_id() as i32),
-                                bytes.as_ref().into(),
-                            ),
-                        );
-                    }
+                Self::send_section_updates(changes, &changes_only);
+                Self::send_section_updates(&updates, &java_recipients);
+                self.send_revealed_entities(reveals, &java_recipients);
+            }
+            for &(pos, _) in changes {
+                if let Some(entity) = self.get_block_entity(&pos) {
+                    self.broadcast_block_entity_data(entity.as_ref(), None);
                 }
             }
 
             let mut bedrock_water_packets = Vec::new();
-            for (block_pos, block_state_id) in &updates {
+            for (block_pos, block_state_id) in changes {
                 let water_state = bedrock_water_state(*block_state_id);
                 let packet = pumpkin_protocol::bedrock::client::CUpdateBlock::with_layer(
                     *block_pos,
@@ -3173,6 +3275,59 @@ impl World {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    fn send_section_updates(updates: &[(BlockPos, BlockStateId)], recipients: &[&JavaClient]) {
+        if recipients.is_empty() {
+            return;
+        }
+        if let &[(pos, id)] = updates {
+            Self::broadcast_java_clients(
+                &CBlockUpdate::new(pos, i32::from(id.as_u16()).into()),
+                recipients.iter().copied(),
+            );
+        } else {
+            Self::broadcast_java_clients(
+                &CMultiBlockUpdate::new(updates),
+                recipients.iter().copied(),
+            );
+        }
+    }
+
+    pub(crate) fn send_revealed_entities(
+        &self,
+        reveals: &[(BlockPos, BlockStateId)],
+        recipients: &[&JavaClient],
+    ) {
+        if recipients.is_empty() {
+            return;
+        }
+        for &(pos, state) in reveals {
+            // Vanilla chests have no update packet. Their saved inventory stays private.
+            if !state.to_block().has_block_entity()
+                || matches!(
+                    state.to_block_id(),
+                    BlockId::CHEST | BlockId::TRAPPED_CHEST | BlockId::ENDER_CHEST
+                )
+            {
+                continue;
+            }
+            // A packet-only reveal must not promote a saved block entity into the live world.
+            let entity = self.get_live_block_entity(&pos).or_else(|| {
+                let nbt = self
+                    .level
+                    .read_chunk_sync(&pos.chunk_position(), |chunk| {
+                        self.get_block_entity_nbt_in_chunk(chunk, &pos)
+                    })??;
+                block_entity_from_nbt(&nbt)
+            });
+            if let Some(entity) = entity
+                && entity.get_position() == pos
+                && entity.get_id() == u32::from(state.to_block().block_entity_type)
+            {
+                self.broadcast_block_entity_data(entity.as_ref(), Some(recipients));
             }
         }
     }
@@ -4901,6 +5056,7 @@ impl World {
         player: &Arc<Player>,
         server: &Arc<Server>,
     ) {
+        let login_epoch = player.chunk_send_epoch.load(Relaxed);
         let dimensions: Vec<ResourceLocation> = server
             .dimensions
             .iter()
@@ -5038,17 +5194,51 @@ impl World {
             (position, info.spawn_yaw, info.spawn_pitch)
         };
 
-        // Load chunks around the real spawn position before teleporting the client there.
-        player.living_entity.entity.set_pos(position);
-        player.living_entity.entity.set_rotation(yaw, pitch);
-        player.living_entity.entity.last_pos.store(position);
-        chunker::update_position(player);
-        if !self.send_center_chunk(player).await {
-            return;
+        if player.chunk_send_epoch.load(Relaxed) == login_epoch {
+            player.living_entity.entity.set_pos(position);
+            player.living_entity.entity.set_rotation(yaw, pitch);
+            player.living_entity.entity.last_pos.store(position);
+            if !self
+                .send_center_chunk_after(player, || chunker::update_position(player))
+                .await
+                && player.chunk_send_epoch.load(Relaxed) == login_epoch
+            {
+                return;
+            }
         }
-
-        debug!("Sending player teleport to {}", player.gameprofile.name);
-        player.request_teleport(position, yaw, pitch);
+        while let Some(transfer) = client.login_transfer.take() {
+            tokio::select! {
+                _ = transfer => {}
+                () = client.await_close_interrupt() => return,
+            }
+        }
+        if player.chunk_send_epoch.load(Relaxed) == login_epoch {
+            debug!("Sending player teleport to {}", player.gameprofile.name);
+            player.request_teleport(position, yaw, pitch);
+        } else {
+            // A teleport supersedes the spawn position, but not the login.
+            let current = player.world();
+            if player.client.closed()
+                || current
+                    .get_player_by_uuid(player.gameprofile.id)
+                    .is_none_or(|online| !Arc::ptr_eq(&online, player))
+            {
+                return;
+            }
+            if current
+                .entity_tracker
+                .has_entity_with_id(player.entity_id())
+            {
+                // The transfer already registered the entity and sent the new world's info.
+                return current
+                    .finish_java_login(player, server, client, true)
+                    .await;
+            }
+            if !std::ptr::eq(current.as_ref(), self) {
+                return;
+            }
+            chunker::update_position(player);
+        }
 
         // Vanilla pairs after the teleport; range, watched section and chunk readiness need the spawn position.
         self.pair_new_player_with_tracked_entities(player);
@@ -5169,6 +5359,16 @@ impl World {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .init_client(client);
 
+        self.finish_java_login(player, server, client, false).await;
+    }
+
+    async fn finish_java_login(
+        &self,
+        player: &Arc<Player>,
+        server: &Arc<Server>,
+        client: &JavaClient,
+        transferred: bool,
+    ) {
         // Sends initial time
         player.send_time(self);
 
@@ -5239,7 +5439,9 @@ impl World {
         }
 
         player.has_played_before.store(true, Ordering::Relaxed);
-        player.on_screen_handler_opened(&player.player_screen_handler);
+        if !transferred {
+            player.on_screen_handler_opened(&player.player_screen_handler);
+        }
 
         player.send_active_effects();
         player.breath_manager.send_air_supply(player);
@@ -5779,8 +5981,10 @@ impl World {
             )]);
 
         // Load chunks and send world info FIRST (before teleport packet)
-        target_world.send_world_info(player);
-        if !target_world.send_center_chunk(player).await {
+        if !target_world
+            .send_center_chunk_after(player, || target_world.send_world_info(player))
+            .await
+        {
             return;
         }
 
@@ -6521,39 +6725,74 @@ impl World {
 
     /// Sends the centre chunk ahead of the teleport and records it as held.
     pub async fn send_center_chunk(&self, player: &Player) -> bool {
+        self.send_center_chunk_after(player, || {}).await
+    }
+
+    pub(crate) async fn send_center_chunk_after(
+        &self,
+        player: &Player,
+        prepare: impl FnOnce(),
+    ) -> bool {
         let ClientPlatform::Java(java_client) = player.client.as_ref() else {
+            prepare();
             return true;
         };
         let center_chunk = player.get_entity().chunk_pos.load();
         let epoch = player.chunk_send_epoch.load(Ordering::Relaxed);
-        let Some(chunk) = self
+        let sender = || {
+            player
+                .chunk_sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        // Reserve before update_position makes the center visible to a concurrent tick.
+        let reservation = sender().reserve_center(center_chunk);
+        let stale = |sender: &crate::net::ChunkSender| {
+            player.chunk_send_epoch.load(Ordering::Relaxed) != epoch
+                || !std::ptr::eq(player.world().as_ref(), self)
+                || !sender.owns_center(&reservation)
+        };
+        prepare();
+        let chunk = self
             .level
             .try_get_or_fetch_chunk(center_chunk, Arc::clone)
-            .await
-        else {
+            .await;
+        if stale(&sender()) {
+            return false;
+        }
+        let Some(chunk) = chunk else {
             player.kick(
                 crate::net::DisconnectReason::Kicked,
                 &TextComponent::text("Could not load the destination chunk."),
             );
             return false;
         };
-        // A cancelled or deferred center send keeps the chunk pending. The batch path
-        // fires `ChunkSend` again and parks the chunk for a later retry if cancelled there.
-        if java_client
-            .send_chunks(&[chunk])
-            .await
-            .sent
-            .contains(&center_chunk)
+        let outcome = java_client.send_chunks(std::slice::from_ref(&chunk)).await;
+        let mut sender = sender();
+        if stale(&sender) {
+            return false;
+        }
+        // A cancelled or deferred send stays pending for the normal batch retry.
+        if !outcome.sent.contains(&center_chunk) {
+            return true;
+        }
+        let current = self.anti_xray.load();
+        // Remember the view that reached the writer. The next tick picks up
+        // permission changes made while the center packet was in flight.
+        let view = current.rules.as_ref().filter(|_| outcome.view.is_some());
+        sender.sync_anti_xray(view);
+        sender.finish_center(center_chunk, &chunk);
+        if outcome.view.as_ref().map(Weak::as_ptr) == view.map(Arc::as_ptr)
+            && self
+                .level
+                .read_chunk_sync(&center_chunk, |loaded| Arc::ptr_eq(&chunk, loaded))
+                == Some(true)
         {
-            let mut sender = player
-                .chunk_sender
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A world change resets the sender under this lock, after bumping the epoch,
-            // so the chunk of the old world is not recorded in the new world's sender
-            if player.chunk_send_epoch.load(Ordering::Relaxed) == epoch {
-                sender.mark_sent_out_of_band(center_chunk);
+            for (pos, missing) in outcome.missing_faces {
+                sender.track_missing_faces(pos, missing, &self.level.loaded_chunks);
             }
+        } else {
+            sender.enqueue_chunk(center_chunk);
         }
         true
     }
@@ -7437,6 +7676,7 @@ impl World {
             return block_state_id;
         }
 
+        self.reveal_after_block_change(*position, replaced_block_state_id, block_state_id);
         let old_block = Block::from_state_id(replaced_block_state_id);
         let new_block = Block::from_state_id(block_state_id);
         let is_new_block = old_block != new_block;
@@ -9426,17 +9666,7 @@ impl World {
             block_entity_nbt.as_ref(),
         );
 
-        if let Some(nbt) = block_entity.update_packet_nbt() {
-            let bytes = pumpkin_nbt::Nbt::from(nbt).write_unnamed();
-            self.broadcast_to_chunk(
-                chunk_pos,
-                &CBlockEntityData::new(
-                    block_entity.get_position(),
-                    VarInt(block_entity.get_id() as i32),
-                    bytes.as_ref().into(),
-                ),
-            );
-        }
+        self.broadcast_block_entity_data(block_entity.as_ref(), None);
 
         let state = self.get_block_state(&block_pos);
         if let Some(data) = bedrock_chest_block_actor(state.id, block_pos)
@@ -9596,22 +9826,99 @@ impl World {
         }
     }
 
+    fn hides_block(&self, rules: &AntiXray, pos: BlockPos, id: BlockStateId) -> bool {
+        pos.0.y < rules.max_block_height
+            && rules.is_target(id)
+            && BlockDirection::all().into_iter().all(|face| {
+                let neighbor = pos.offset(face.to_offset());
+                self.get_block_state_id_if_loaded(&neighbor).map_or_else(
+                    || neighbor.chunk_position() != pos.chunk_position(),
+                    |id| rules.is_solid(id),
+                )
+            })
+    }
+
+    pub(crate) fn can_sync_block(
+        &self,
+        client: &JavaClient,
+        pos: BlockPos,
+        id: BlockStateId,
+    ) -> bool {
+        let settings = self.anti_xray.load();
+        let Some(rules) = &settings.rules else {
+            return true;
+        };
+        !self.hides_block(rules, pos, id)
+            || (settings.config.use_permission
+                && self.server.upgrade().is_some_and(|server| {
+                    settings.view_for(client, &server).is_none()
+                        && settings.same_rules(&self.anti_xray.load())
+                }))
+    }
+
+    fn broadcast_block_entity_data(
+        &self,
+        entity: &dyn BlockEntity,
+        revealed_to: Option<&[&JavaClient]>,
+    ) {
+        let pos = entity.get_position();
+        let chunk_pos = pos.chunk_position();
+        let settings = self.anti_xray.load();
+        // An explicit reveal already sent the real state, even for an enclosed target.
+        let hidden = if revealed_to.is_none()
+            && let Some(rules) = &settings.rules
+            && pos.0.y < rules.max_block_height
+        {
+            let Some(id) = self.get_block_state_id_if_loaded(&pos) else {
+                return;
+            };
+            self.hides_block(rules, pos, id)
+        } else {
+            false
+        };
+        if hidden && !settings.config.use_permission {
+            return;
+        }
+
+        let Some(nbt) = entity.update_packet_nbt() else {
+            return;
+        };
+        let bytes = pumpkin_nbt::Nbt::from(nbt).write_unnamed();
+        let packet =
+            CBlockEntityData::new(pos, VarInt(entity.get_id() as i32), bytes.as_ref().into());
+        if let Some(recipients) = revealed_to {
+            Self::broadcast_java_clients(&packet, recipients.iter().copied());
+            return;
+        }
+        if !hidden {
+            self.broadcast_to_chunk(chunk_pos, &packet);
+            return;
+        }
+
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        let players = self.players.load();
+        let recipients = players.iter().filter_map(|player| {
+            let client = player.client.java()?;
+            (player
+                .watched_section
+                .load()
+                .is_within_distance(chunk_pos.x, chunk_pos.y)
+                && settings.view_for(client, &server).is_none()
+                && settings.same_rules(&self.anti_xray.load())
+                && std::ptr::eq(player.world().as_ref(), self))
+            .then_some(client)
+        });
+        Self::broadcast_java_clients(&packet, recipients);
+    }
+
     pub fn update_block_entity(&self, block_entity: &Arc<dyn BlockEntity>) {
         let block_pos = block_entity.get_position();
         let chunk_pos = block_pos.chunk_position();
         let block_entity_nbt = block_entity.chunk_data_nbt();
 
-        if let Some(nbt) = block_entity.update_packet_nbt() {
-            let bytes = pumpkin_nbt::Nbt::from(nbt).write_unnamed();
-            self.broadcast_to_chunk(
-                chunk_pos,
-                &CBlockEntityData::new(
-                    block_entity.get_position(),
-                    VarInt(block_entity.get_id() as i32),
-                    bytes.as_ref().into(),
-                ),
-            );
-        }
+        self.broadcast_block_entity_data(block_entity.as_ref(), None);
 
         if let Some(full_nbt) = Self::pending_block_entity_nbt(
             block_entity.as_ref(),
@@ -10929,6 +11236,86 @@ mod tests {
     use pumpkin_data::{packet::clientbound::play::SOUND, sound::Sound};
     use pumpkin_protocol::ser::NetworkReadExt;
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn java_login_finishes_when_a_plugin_teleports_during_the_center_send()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            entity::{EntityBase, ai::test_support},
+            plugin::{EventPriority, world::chunk_send::ChunkSend},
+        };
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_util::math::vector3::Vector3;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        const DESTINATION: Vector3<f64> = Vector3::new(32.5, 72.0, 8.5);
+        struct TeleportOnChunk(Uuid, Arc<super::World>);
+        impl EventRwHandler<ChunkSend> for TeleportOnChunk {
+            fn handle<'a>(
+                &'a self,
+                _server: &'a Arc<Server>,
+                event: &'a mut ChunkSend,
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    if event.world.dimension == Dimension::OVERWORLD
+                        && let Some(player) = event.world.get_player_by_uuid(self.0)
+                    {
+                        if Arc::ptr_eq(&event.world, &self.1) {
+                            player.request_teleport(DESTINATION, 0.0, 0.0);
+                        } else {
+                            player
+                                .teleport_world(self.1.clone(), DESTINATION, None, None)
+                                .await;
+                        }
+                    }
+                })
+            }
+        }
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        force_test_chunk(&world);
+        let nether = server.try_create_world_with_seed(
+            "login_nether".into(),
+            Dimension::THE_NETHER,
+            None,
+        )?;
+        let center = Vector2::new(2, 0);
+        nether
+            .level
+            .loaded_chunks
+            .insert(center, pumpkin_world::chunk::ChunkData::empty_sync(2, 0));
+        for target in [&world, &nether] {
+            let (player, mut peer) =
+                test_support::java_sound_recipient(&server, &world, "Joining")?;
+            player.has_played_before.store(true, Relaxed);
+            player.get_entity().set_pos(Vector3::new(8.5, 64.0, 8.5));
+            server.plugin_manager.register_blocking(
+                Arc::new(TeleportOnChunk(player.gameprofile.id, target.clone())),
+                EventPriority::Normal,
+                None,
+            );
+
+            let mut sink = tokio::io::sink();
+            tokio::select! {
+                () = world.spawn_java_player(&server.basic_config, &player, &server) => {}
+                _ = tokio::io::copy(&mut peer, &mut sink) => return Err("Login connection closed".into()),
+            }
+            assert_eq!(player.position(), DESTINATION);
+            assert_eq!(player.watched_section.load().center, center);
+            assert!(Arc::ptr_eq(&player.world(), target));
+            assert!(target.entity_tracker.has_entity_with_id(player.entity_id()));
+            assert_eq!(
+                world.entity_tracker.has_entity_with_id(player.entity_id()),
+                Arc::ptr_eq(target, &world)
+            );
+            assert!(server.has_scoreboard_recipient(&player));
+            target.remove_player(&player, true).await;
+        }
+        server.shutdown().await;
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn java_login_skips_a_departed_player_from_its_snapshot()

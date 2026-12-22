@@ -134,6 +134,10 @@ impl JavaClient {
                             player
                                 .current_block_destroy_stage
                                 .store(progress, Ordering::Relaxed);
+                            // Instant breaks reveal through the actual block change.
+                            if speed > 0.0 && Arc::ptr_eq(&entity.world.load(), &world) {
+                                world.reveal_nearby_blocks(position);
+                            }
                         }
                     }
                     self.update_sequence(player_action.sequence.0);

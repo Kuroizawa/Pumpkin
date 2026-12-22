@@ -3587,8 +3587,20 @@ impl Player {
             return;
         }
         let world = self.world();
-        for pos in resync {
-            if let Some(block_entity) = world.get_block_entity(&pos)
+        for (source, pos) in resync {
+            if source.as_ptr() != Arc::as_ptr(&world) {
+                continue;
+            }
+            // The target can become hidden or lose its bypass between prediction and ACK.
+            if world.anti_xray.load().rules.is_some()
+                && !world
+                    .get_block_state_id_if_loaded(&pos)
+                    .is_some_and(|id| world.can_sync_block(client, pos, id))
+            {
+                continue;
+            }
+            if Arc::ptr_eq(&self.living_entity.entity.world.load(), &world)
+                && let Some(block_entity) = world.get_block_entity(&pos)
                 && let Some(nbt) = block_entity.chunk_data_nbt()
             {
                 let bytes = pumpkin_nbt::Nbt::from(nbt).write_unnamed();
@@ -3906,9 +3918,14 @@ impl Player {
         if let Ok(listener) = self.chunk_listener.try_lock()
             && let Ok(mut sender) = self.chunk_sender.try_lock()
         {
+            let world = self.living_entity.entity.world.load();
             let watched = self.watched_section.load();
-            while let Ok((pos, _)) = listener.try_recv() {
-                if watched.is_within_distance(pos.x, pos.y) {
+            while let Ok((pos, chunk)) = listener.try_recv() {
+                // A neighbor just outside the view can expose the edge of a held chunk.
+                sender.neighbor_loaded(pos, &world.level.loaded_chunks);
+                if watched.is_within_distance(pos.x, pos.y)
+                    && !sender.tracks_chunk_source(pos, &chunk)
+                {
                     sender.enqueue_chunk(pos);
                 }
             }
@@ -3917,24 +3934,50 @@ impl Player {
         let world = self.world();
         let player_chunk = self.get_entity().chunk_pos.load();
         let epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
-        let version = match self.client.as_ref() {
-            ClientPlatform::Java(java_client) => java_client.version.load(),
-            ClientPlatform::Bedrock(_) => JavaMinecraftVersion::V_1_20_2,
-            ClientPlatform::SimulatedPlayer(_) => JavaMinecraftVersion::Unknown,
+        // Permission plugins may call back into the sender. Resolve the view outside
+        // the lock, even for stationary players with no chunks pending.
+        let (version, view) = match self.client.as_ref() {
+            ClientPlatform::Java(client) => (
+                client.version.load(),
+                world.anti_xray.load().view_for(client, server).cloned(),
+            ),
+            ClientPlatform::Bedrock(_) => (JavaMinecraftVersion::V_1_20_2, None),
+            ClientPlatform::SimulatedPlayer(_) => (JavaMinecraftVersion::Unknown, None),
         };
 
         let view_distance = self.watched_section.load().view_distance;
+        let mut revealed_entities = Vec::new();
         let prepared_batch = if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
             None
         } else {
             self.chunk_sender.try_lock().ok().and_then(|mut sender| {
+                if let Some(client) = self.client.java() {
+                    // The pre-teleport batch stays open while its writer is awaited.
+                    if sender.center_in_flight()
+                        || self.chunk_send_epoch.load(Ordering::Relaxed) != epoch
+                        || !Arc::ptr_eq(&self.living_entity.entity.world.load(), &world)
+                    {
+                        return None;
+                    }
+                    sender.sync_anti_xray(view.as_ref());
+                    revealed_entities =
+                        sender.flush_chunk_updates(&world.level.loaded_chunks, client);
+                }
                 sender.prepare_batch(&world.level, player_chunk, view_distance, epoch, version)
             })
         };
 
+        // Reading an entity's update NBT may take locks or call plugin code.
+        if !revealed_entities.is_empty()
+            && let Some(client) = self.client.java()
+            && self.chunk_send_epoch.load(Ordering::Relaxed) == epoch
+            && Arc::ptr_eq(&self.living_entity.entity.world.load(), &world)
+        {
+            world.send_revealed_entities(&revealed_entities, &[client]);
+        }
         if let Some(batch) = prepared_batch {
             match self.client.as_ref() {
-                ClientPlatform::Java(_) => {
+                ClientPlatform::Java(client) => {
                     let mut batch = batch;
                     let cancelled = match world.server.upgrade() {
                         Some(server) if server.plugin_manager.has_handlers::<ChunkSend>() => {
@@ -3942,15 +3985,30 @@ impl Player {
                         }
                         _ => Vec::new(),
                     };
-                    let encoded = crate::net::ChunkSender::encode_batch_shared(
+                    let encoded = crate::net::ChunkSender::encode_batch_for(
                         &batch,
                         &world.encoded_chunk_cache,
+                        view.as_deref(),
                     );
-                    let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
+                    // ChunkSend handlers or concurrent permission changes can invalidate
+                    // this batch. Leave its chunks pending for the next tick.
+                    let settings = world.anti_xray.load();
+                    let same_view = settings.view_for(client, server).map(Arc::as_ptr)
+                        == view.as_ref().map(Arc::as_ptr);
                     let commit = self.chunk_sender.try_lock().map_or_else(
                         |_| crate::net::JavaCommit::default(),
                         |mut sender| {
+                            let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
+                            if sender.center_in_flight()
+                                || current_epoch != batch.epoch_snapshot
+                                || !Arc::ptr_eq(&self.living_entity.entity.world.load(), &world)
+                            {
+                                return crate::net::JavaCommit::default();
+                            }
                             sender.cancel_pending(&batch, current_epoch, &cancelled);
+                            if !same_view || !settings.same_rules(&world.anti_xray.load()) {
+                                return crate::net::JavaCommit::default();
+                            }
                             sender.commit_batch(&batch, &encoded, &self.client, current_epoch)
                         },
                     );
@@ -4297,6 +4355,12 @@ impl Player {
         let state_id = world.get_block_state_id(&position);
         match self.client.as_ref() {
             ClientPlatform::Java(client) => {
+                // The ACK restores the client's pre-prediction state, including its disguise.
+                if !world.can_sync_block(client, position, state_id)
+                    || !Arc::ptr_eq(&self.living_entity.entity.world.load(), world)
+                {
+                    return;
+                }
                 client.try_send_packet(&CBlockUpdate::new(
                     position,
                     VarInt(i32::from(state_id.as_u16())),
@@ -4310,7 +4374,7 @@ impl Player {
                         .pending_block_entity_resync
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(position);
+                        .push((Arc::downgrade(world), position));
                 }
             }
             ClientPlatform::Bedrock(client) => {
@@ -5968,6 +6032,17 @@ impl Player {
                 self.last_sent_food.store(u8::MAX, Ordering::Relaxed);
                 self.last_sent_xp.store(-1, Ordering::Relaxed);
                 self.leave_vehicle_and_passengers_for_world_change();
+                // Removing the player precedes the asynchronous chunk unload and epoch
+                // change. Keep a concurrent login from registering them back here.
+                let login = if let Some(client) = self.client.java()
+                    && !current_world.entity_tracker.has_entity_with_id(self.entity_id())
+                {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    client.login_transfer.store(Some(rx));
+                    Some(tx)
+                } else {
+                    None
+                };
                 let Some(player) = current_world.remove_player(self, false).await else {
                     return false;
                 };
@@ -6082,14 +6157,16 @@ impl Player {
 
                 self.on_screen_handler_opened(&self.player_screen_handler);
 
-                new_world.send_world_info(&player);
-                if !new_world.send_center_chunk(&player).await {
+                if !new_world.send_center_chunk_after(&player, || new_world.send_world_info(&player)).await {
                     return false;
                 }
 
                 // TODO: a world change fires both `PlayerChangeWorldEvent` and
                 // `PlayerTeleportEvent`, so plugins see two events for one teleport.
                 player.send_teleport(position, event_yaw, event_pitch);
+                if let Some(login) = login {
+                    let _ = login.send(());
+                }
 
                 if let Some(vehicle_id) = mount_vehicle_id {
                     new_world.queue_pending_mount(vehicle_id, self.gameprofile.id);
@@ -8987,6 +9064,12 @@ impl Player {
             .permission_manager
             .has_permission(&self.gameprofile.id, node, level);
 
+        if !server
+            .plugin_manager
+            .has_handlers::<PlayerPermissionCheckEvent>()
+        {
+            return result;
+        }
         let mut event = PlayerPermissionCheckEvent::new(self.clone(), node.to_string(), result);
         let server_arc = self.world().server.upgrade();
         if let Some(server_arc) = server_arc {

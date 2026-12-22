@@ -1,7 +1,10 @@
 //! `LEVEL_CHUNK_WITH_LIGHT`: heightmaps, block and biome sections, block entities, light.
 
+use super::anti_xray::{AntiXray, ChunkEdges, ChunkMask, LoadedChunks, SectionBlocks};
 use super::light;
 use super::util::write_compound_nbt;
+use bytes::{Buf, Bytes};
+use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_data::packet::clientbound::play::LEVEL_CHUNK_WITH_LIGHT;
 use pumpkin_protocol::ClientPacket;
 use pumpkin_protocol::codec::var_int::VarInt;
@@ -51,6 +54,57 @@ impl ClientPacket for CChunkData<'_> {
         mut write: impl Write,
         version: &JavaMinecraftVersion,
     ) -> Result<(), WritingError> {
+        self.write_header(&mut write)?;
+        let mut sections = Vec::new();
+        self.write_sections(&mut sections, None)?;
+        write.write_var_int(&Self::section_length(sections.len())?)?;
+        write.write_slice(&sections)?;
+        self.write_tail(write, *version, None)
+    }
+}
+
+impl CChunkData<'_> {
+    pub(crate) fn encode(
+        &self,
+        loaded: &LoadedChunks,
+        anti_xray: Option<&AntiXray>,
+    ) -> Result<(Bytes, ChunkEdges), WritingError> {
+        let mut mask = anti_xray
+            .filter(|rules| rules.max_block_height > self.chunk.section.min_y)
+            .map(|rules| ChunkMask::new(rules, self.chunk, loaded))
+            .transpose()?;
+        let mut buf = Vec::with_capacity(32 * 1024);
+        buf.write_var_int(&VarInt(Self::to_id(CURRENT_MC_VERSION)))?;
+        self.write_header(&mut buf)?;
+
+        // The section length is only known after masking. Move the short header
+        // into the unused prefix so the section bytes never need a second buffer.
+        let header_len = buf.len();
+        let sections_start = header_len + VarInt::MAX_SIZE.get();
+        buf.resize(sections_start, 0);
+        self.write_sections(&mut buf, mask.as_mut())?;
+        let length = Self::section_length(buf.len() - sections_start)?;
+        let skip = VarInt::MAX_SIZE.get() - length.written_size();
+        buf.copy_within(..header_len, skip);
+        let mut prefix = &mut buf[header_len + skip..sections_start];
+        length.encode(&mut prefix)?;
+        self.write_tail(&mut buf, CURRENT_MC_VERSION, mask.as_ref())?;
+        let mut packet = Bytes::from(buf);
+        packet.advance(skip);
+        Ok((
+            packet,
+            mask.map_or_else(ChunkEdges::default, |mask| {
+                mask.into_edges(self.chunk, loaded)
+            }),
+        ))
+    }
+
+    fn section_length(len: usize) -> Result<VarInt, WritingError> {
+        len.try_into()
+            .map_err(|_| WritingError::Message(format!("{len} is not representable as a VarInt!")))
+    }
+
+    fn write_header(&self, write: &mut impl Write) -> Result<(), WritingError> {
         let chunk = self.chunk;
         write.write_i32_be(chunk.x)?;
         write.write_i32_be(chunk.z)?;
@@ -75,38 +129,64 @@ impl ClientPacket for CChunkData<'_> {
             }
         }
 
-        let mut sections_buf = Vec::new();
-        {
-            let block_sections =
-                chunk.section.block_sections.read().map_err(|_| {
-                    WritingError::Message("block_sections read lock poisoned".into())
-                })?;
-            for (section_index, block_palette) in block_sections.iter().enumerate() {
-                sections_buf.write_i16_be(block_palette.non_air_block_count() as i16)?;
-                sections_buf.write_i16_be(block_palette.liquid_block_count() as i16)?;
-                write_palette(&mut sections_buf, block_palette.convert_network())?;
+        Ok(())
+    }
 
-                let biomes = self.biomes.get(section_index).ok_or_else(|| {
-                    WritingError::Message(format!("no upscaled biomes for section {section_index}"))
-                })?;
-                write_palette(&mut sections_buf, biomes.convert_network())?;
-            }
+    fn write_sections(
+        &self,
+        sections_buf: &mut Vec<u8>,
+        mut mask: Option<&mut ChunkMask<'_>>,
+    ) -> Result<(), WritingError> {
+        let chunk = self.chunk;
+        let block_sections = chunk
+            .section
+            .block_sections
+            .read()
+            .map_err(|_| WritingError::Message("block_sections read lock poisoned".into()))?;
+        for (section_index, block_palette) in block_sections.iter().enumerate() {
+            let blocks = mask
+                .as_mut()
+                .and_then(|mask| mask.project(&block_sections, section_index))
+                .unwrap_or_else(|| SectionBlocks {
+                    non_air: block_palette.non_air_block_count(),
+                    liquid: block_palette.liquid_block_count(),
+                    palette: block_palette.convert_network(),
+                });
+            sections_buf.write_i16_be(blocks.non_air as i16)?;
+            sections_buf.write_i16_be(blocks.liquid as i16)?;
+            write_palette(sections_buf, blocks.palette)?;
+
+            let biomes = self.biomes.get(section_index).ok_or_else(|| {
+                WritingError::Message(format!("no upscaled biomes for section {section_index}"))
+            })?;
+            write_palette(sections_buf, biomes.convert_network())?;
         }
-        write.write_var_int(&sections_buf.len().try_into().map_err(|_| {
-            WritingError::Message(format!(
-                "{} is not representable as a VarInt!",
-                sections_buf.len()
-            ))
-        })?)?;
-        write.write_slice(&sections_buf)?;
 
+        Ok(())
+    }
+
+    fn write_tail(
+        &self,
+        mut write: impl Write,
+        version: JavaMinecraftVersion,
+        mask: Option<&ChunkMask<'_>>,
+    ) -> Result<(), WritingError> {
+        let chunk = self.chunk;
         {
             let block_entities = chunk
                 .pending_block_entities
                 .lock()
                 .map_err(|_| WritingError::Message("block_entities lock poisoned".into()))?;
-            write.write_var_int(&VarInt(block_entities.len() as i32))?;
-            for (pos, nbt) in block_entities.iter() {
+            let visible = block_entities
+                .iter()
+                .filter(|(pos, _)| mask.is_none_or(|mask| !mask.hides(pos)));
+            let count = if mask.is_some() {
+                visible.clone().count()
+            } else {
+                block_entities.len()
+            };
+            write.write_var_int(&VarInt(count as i32))?;
+            for (pos, nbt) in visible {
                 let local_xz =
                     ((get_local_cord(pos.0.x) & 0xF) << 4) | (get_local_cord(pos.0.z) & 0xF);
 
@@ -135,12 +215,12 @@ impl ClientPacket for CChunkData<'_> {
                 ] {
                     client_nbt.child_tags.remove(key);
                 }
-                write_compound_nbt(&mut write, &client_nbt, *version)?;
+                write_compound_nbt(&mut write, &client_nbt, version)?;
             }
         }
 
         // Same masks as LIGHT_UPDATE, see `light::sky_light_masks`.
-        light::write_chunk_light(chunk, self.has_skylight, &mut write, *version)
+        light::write_chunk_light(chunk, self.has_skylight, &mut write, version)
     }
 }
 
@@ -181,6 +261,38 @@ mod tests {
     }
 
     #[test]
+    fn anti_xray_section_counts_match_air_and_water_decoys() {
+        use pumpkin_config::world::AntiXrayConfig;
+        use pumpkin_data::{Block, dimension::Dimension};
+        use pumpkin_world::chunk::{ChunkSections, palette::BlockPalette};
+
+        let mut chunk = ChunkData::empty(0, 0);
+        chunk.section = ChunkSections::new(1, 0);
+        chunk.section.block_sections.write().unwrap()[0] =
+            BlockPalette::Homogeneous(Block::STONE.default_state.id);
+        let biomes = test_biomes(&chunk);
+        let packet = CChunkData::new(&chunk, &biomes, true);
+        // Only the top and bottom layers touch air. Unloaded side neighbors conceal the rest.
+        let exposed = 2 * BlockPalette::SIZE.pow(2) as u16;
+        let volume = BlockPalette::VOLUME as u16;
+        for (decoy, counts) in [("air", (exposed, 0)), ("water", (volume, volume - exposed))] {
+            let config = AntiXrayConfig {
+                enabled: true,
+                engine_mode: AntiXrayConfig::OBFUSCATE_LAYER,
+                hidden_blocks: vec![decoy.into()],
+                replacement_blocks: vec!["stone".into()],
+                ..Default::default()
+            };
+            let rules = AntiXray::new(&config, &Dimension::OVERWORLD).unwrap();
+            let mut mask = ChunkMask::new(&rules, &chunk, &LoadedChunks::default()).unwrap();
+            let mut bytes = Vec::new();
+            packet.write_sections(&mut bytes, Some(&mut mask)).unwrap();
+            let mut section = bytes.as_slice();
+            assert_eq!((section.get_u16(), section.get_u16()), counts, "{decoy}");
+        }
+    }
+
+    #[test]
     fn chunk_data_all_versions() {
         let chunk = ChunkData::empty(0, 0);
         let biomes = test_biomes(&chunk);
@@ -200,6 +312,38 @@ mod tests {
                 !buf.is_empty(),
                 "Serialized buffer must not be empty for version {version:?}"
             );
+        }
+    }
+
+    #[test]
+    fn in_place_chunk_matches_streamed_packet_across_section_length_widths() {
+        use pumpkin_data::Block;
+        use pumpkin_world::chunk::ChunkSections;
+
+        let mut chunk = ChunkData::empty(0, 0);
+        chunk.section = ChunkSections::new(8, 0);
+        let biomes = test_biomes(&chunk);
+        let packet = CChunkData::new(&chunk, &biomes, true);
+        let loaded = LoadedChunks::default();
+        for count in [0, 1, 8] {
+            for palette in chunk
+                .section
+                .block_sections
+                .write()
+                .unwrap()
+                .iter_mut()
+                .take(count)
+            {
+                palette.set(0, 0, 0, Block::STONE.default_state.id);
+            }
+            let mut streamed = Vec::new();
+            streamed
+                .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
+                .unwrap();
+            packet
+                .write_packet_data(&mut streamed, &CURRENT_MC_VERSION)
+                .unwrap();
+            assert_eq!(packet.encode(&loaded, None).unwrap().0, streamed);
         }
     }
 

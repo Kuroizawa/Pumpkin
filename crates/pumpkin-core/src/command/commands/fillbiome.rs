@@ -8,13 +8,19 @@ use crate::command::context::command_context::CommandContext;
 use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
+use crate::net::ClientPlatform;
 use crate::net::java::chunk_data::{CChunkData, section_biomes};
+use crate::server::Server;
+use crate::world::World;
 use pumpkin_data::translation;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
+use pumpkin_world::chunk::ChunkData;
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
+use tracing::error;
 
 const DESCRIPTION: &str = "Changes biomes of an area.";
 const PERMISSION: &str = "minecraft:command.fillbiome";
@@ -121,9 +127,7 @@ impl CommandExecutor for FillBiomeExecutor {
 
             if let Some((count, Some(chunk))) = result {
                 changed_count += count;
-                let biomes = section_biomes(&chunk, &world.level);
-                let packet = CChunkData::new(&chunk, &biomes, world.dimension.has_skylight);
-                world.broadcast_to_chunk_except(chunk_pos, &[], &packet);
+                resend_chunk(context.server(), &world, &chunk, chunk_pos);
             }
         }
 
@@ -143,6 +147,61 @@ impl CommandExecutor for FillBiomeExecutor {
         context.source.send_feedback(msg, true);
 
         Ok(changed_count)
+    }
+}
+
+fn resend_chunk(server: &Server, world: &World, chunk: &ChunkData, pos: Vector2<i32>) {
+    let biomes = section_biomes(chunk, &world.level);
+    let packet = CChunkData::new(chunk, &biomes, world.dimension.has_skylight);
+    let settings = world.anti_xray.load_full();
+
+    // A biome refresh sends the whole chunk. Encode at most once per view.
+    let mut raw = None;
+    let mut masked = None;
+    for player in world.players.load_full().iter() {
+        let ClientPlatform::Java(client) = player.client.as_ref() else {
+            continue;
+        };
+        if !player
+            .watched_section
+            .load()
+            .is_within_distance(pos.x, pos.y)
+        {
+            continue;
+        }
+        let view = settings.view_for(client, server);
+        let payload = if view.is_some() {
+            &mut masked
+        } else {
+            &mut raw
+        };
+        if let Some((data, missing)) = payload.get_or_insert_with(|| {
+            packet
+                .encode(&world.level.loaded_chunks, view.map(Arc::as_ref))
+                .inspect_err(|err| error!("Failed to write chunk data: {err:?}"))
+                .ok()
+        }) && settings.view_for(client, server).is_some() == view.is_some()
+            && std::ptr::eq(player.world().as_ref(), world)
+            && settings.same_rules(&world.anti_xray.load())
+            && client.try_enqueue_packet_data(data.clone())
+            && (!missing.faces.is_empty()
+                || (settings.rules.is_some() && settings.config.use_permission))
+        {
+            let mut sender = player
+                .chunk_sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if std::ptr::eq(player.world().as_ref(), world)
+                && sender.is_chunk_sent(&pos)
+                && settings.same_rules(&world.anti_xray.load())
+            {
+                // A temporary bypass between ticks must not leave a raw copy behind.
+                sender.sync_anti_xray(view);
+                if !missing.faces.is_empty() {
+                    sender.track_missing_faces(pos, missing.clone(), &world.level.loaded_chunks);
+                }
+            }
+        }
     }
 }
 
